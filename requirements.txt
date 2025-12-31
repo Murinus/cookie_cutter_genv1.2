@@ -1,0 +1,11 @@
+customtkinter
+shapely
+trimesh
+scipy
+numpy
+Pillow
+scikit-image
+pyinstaller
+mapbox_earcut
+lxml
+svg.path

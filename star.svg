@@ -1,0 +1,4 @@
+<svg viewBox="0 0 100 100" xmlns="http://www.w3.org/2000/svg">
+  <!-- A simple star shape -->
+  <polygon points="50,5 20,95 95,35 5,35 80,95" fill="none" stroke="black" />
+</svg>
