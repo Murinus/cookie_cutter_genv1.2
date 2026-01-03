@@ -12,7 +12,7 @@ class CookieCutterGenerator:
     def __init__(self):
         pass
 
-    def load_image(self, file_path):
+    def load_image(self, file_path, invert=False):
         """
         Loads a raster image (PNG/JPG), finds contours, and returns shapely polygons.
         Assumes a dark shape on a light background (or sufficiently contrasting).
@@ -25,12 +25,13 @@ class CookieCutterGenerator:
             img = Image.open(file_path).convert('L')
             img_arr = np.array(img)
             
-            # Thresholding: Assume shape is darker than background (typical drawing)
-            # If the image is white-on-black, this might invert. 
-            # We can try to auto-detect or just assume standard < 128 is "ink"
-            # Inverting standard "ink on paper" logic: 0 (black) is shape. 255 (white) is BG.
-            # So mask = text/shape
-            mask = img_arr < 200 # fairly high threshold to catch light grey lines too
+            # Thresholding
+            # Default: Dark (< 200) is shape.
+            # Invert: Light (> 200) is shape.
+            if invert:
+                 mask = img_arr > 200
+            else:
+                 mask = img_arr < 200 
             
             # Find contours
             contours = skimage.measure.find_contours(mask, 0.5)
@@ -87,16 +88,17 @@ class CookieCutterGenerator:
         # But let's assume standard closed shapes for now.
         polygons_closed = path_obj.polygons_closed
         
-        # If no closed polygons found (e.g. just lines), we might need to handle that.
-        # But for a cookie cutter, you generally want a closed shape.
-        if not polygons_closed:
-             # Try to see if we can close them or if they are just paths
-             raise ValueError("No closed polygons found in SVG. Please ensure paths are closed.")
-             
+
         # Combine all polygons into one or return list? 
         # Usually a file might have multiple parts (like inner holes).
         # We will process each root polygon.
-        return polygons_closed
+        
+        # Check if list is empty (handles both list and numpy array)
+        if len(polygons_closed) == 0:
+             # Try to see if we can close them or if they are just paths
+             raise ValueError("No closed polygons found in SVG. Please ensure paths are closed.")
+
+        return list(polygons_closed)
 
     def generate_mesh(self, polygon, 
                       cutter_height=15.0, 
@@ -155,21 +157,93 @@ class CookieCutterGenerator:
         
         return combined_mesh
 
-    def process_file(self, input_path, output_path, **kwargs):
+    def generate_stamp_mesh(self, polygons, 
+                            cutter_height=15.0, 
+                            cutter_thickness=0.8,
+                            base_height=3.0, 
+                            base_width=4.0,
+                            stamp_offset=2.0):
+        """
+        Generates a stamp-style cookie cutter (solid backplate with imprints).
+        Assumes the largest polygon is the outline, and others are internal details.
+        """
+        if len(polygons) == 0:
+            return None
+            
+        # 1. Sort polygons by area (Largest is outline)
+        polygons = sorted(polygons, key=lambda p: p.area, reverse=True)
+        outline_poly = polygons[0]
+        detail_polys = polygons[1:]
+        
+        # 2. Center everything based on outline
+        centroid = outline_poly.centroid
+        outline_poly = translate(outline_poly, xoff=-centroid.x, yoff=-centroid.y)
+        detail_polys = [translate(p, xoff=-centroid.x, yoff=-centroid.y) for p in detail_polys]
+        
+        # 3. Create Solid Base (The "Handle/Plate")
+        # For a stamp, the base is a solid plate filling the outline + offset
+        base_shape = outline_poly.buffer(base_width, join_style=shapely.geometry.JOIN_STYLE.round)
+        base_mesh = trimesh.creation.extrude_polygon(base_shape, height=base_height)
+        
+        # 4. Create Cutting Wall (Follows Outline)
+        # Offset outwards from outline
+        wall_outer = outline_poly.buffer(cutter_thickness, join_style=shapely.geometry.JOIN_STYLE.round)
+        wall_shape = wall_outer.difference(outline_poly)
+        wall_mesh = trimesh.creation.extrude_polygon(wall_shape, height=cutter_height)
+        # Move on top of base
+        wall_mesh.apply_translation([0, 0, base_height])
+        
+        # 5. Create Imprint Walls (Inner Details)
+        # These are slightly shorter than the cutting wall
+        imprint_height = max(1.0, cutter_height - stamp_offset)
+        imprint_meshes = []
+        
+        for poly in detail_polys:
+            # For lines/thin shapes, buffer them to give them thickness
+            # If it's already a wide polygon, we might process differently, 
+            # but usually SVGs from drawings are thin paths or filled shapes.
+            # Let's assume we want a wall of 'cutter_thickness' centered on the line/poly edge?
+            # Or if it's a solid shape (like a heart inside), do we want the whole heart filled?
+            # Usually stamps have ridges. 
+            # Let's treat them as *lines* or *filled shapes*?
+            # If filled shape: extrude the shape itself? Or the outline of the shape?
+            # Cookie stamps usually impress the *filled* area if it's small, or the outline.
+            # Let's simple extrude the polygon itself.
+            # If the polygon is just a line (area ~ 0), we might need to buffer it.
+            
+            # Use buffer to ensure thickness
+            # If we want the detail to be the POSITIVE space (pressing into cookie), we extrude it.
+            imp_shape = poly.buffer(cutter_thickness/2, join_style=shapely.geometry.JOIN_STYLE.round)
+            imp_mesh = trimesh.creation.extrude_polygon(imp_shape, height=imprint_height)
+            imp_mesh.apply_translation([0, 0, base_height])
+            imprint_meshes.append(imp_mesh)
+            
+        # 6. Combine
+        meshes = [base_mesh, wall_mesh] + imprint_meshes
+        combined_mesh = trimesh.util.concatenate(meshes)
+        
+        return combined_mesh
+
+    def process_file(self, input_path, output_path, stamp_mode=False, **kwargs):
         polygons = self.load_svg(input_path)
         
-        meshes = []
-        for poly in polygons:
-            mesh = self.generate_mesh(poly, **kwargs)
-            meshes.append(mesh)
-            
-        if len(meshes) > 1:
-            final_mesh = trimesh.util.concatenate(meshes)
+        if stamp_mode and len(polygons) > 1:
+            print("Processing as Stamp/Imprint cutter...")
+            final_mesh = self.generate_stamp_mesh(polygons, **kwargs)
         else:
-            final_mesh = meshes[0]
+            meshes = []
+            for poly in polygons:
+                mesh = self.generate_mesh(poly, **kwargs)
+                meshes.append(mesh)
+                
+            if len(meshes) > 1:
+                final_mesh = trimesh.util.concatenate(meshes)
+            else:
+                final_mesh = meshes[0]
             
-        final_mesh.export(output_path)
-        print(f"Exported cookie cutter to {output_path}")
+        if final_mesh:
+            final_mesh.export(output_path)
+            print(f"Exported cookie cutter to {output_path}")
 
 if __name__ == "__main__":
     # Simple test

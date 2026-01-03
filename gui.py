@@ -13,7 +13,7 @@ class CookieCutterApp(ctk.CTk):
     def __init__(self):
         super().__init__()
 
-        self.title("Cookie Cutter Generator v1.1")
+        self.title("Cookie Cutter Generator v1.2")
         self.geometry("600x650")
 
         # Layout configuration
@@ -91,6 +91,16 @@ class CookieCutterApp(ctk.CTk):
         self.target_size_slider.set(100)
         self.target_size_slider.grid(row=7, column=0, padx=10, pady=(0,10), sticky="ew")
 
+        # Stamp Mode
+        self.stamp_mode_var = ctk.BooleanVar(value=False)
+        self.stamp_switch = ctk.CTkSwitch(self.settings_frame, text="Stamp / Imprint Mode", variable=self.stamp_mode_var)
+        self.stamp_switch.grid(row=8, column=0, padx=10, pady=(10,5), sticky="w")
+        
+        # Invert Image Mode
+        self.invert_var = ctk.BooleanVar(value=False)
+        self.invert_switch = ctk.CTkSwitch(self.settings_frame, text="Invert Image (Light on Dark)", variable=self.invert_var)
+        self.invert_switch.grid(row=9, column=0, padx=10, pady=(5,10), sticky="w")
+
         self.settings_frame.grid_columnconfigure(0, weight=1)
 
         # Action Buttons Frame
@@ -116,13 +126,20 @@ class CookieCutterApp(ctk.CTk):
         self.update_sides(5)
 
     def setup_file_tab(self):
-        tab = self.tab_view.tab("File")
-        
-        self.select_file_btn = ctk.CTkButton(tab, text="Select SVG/Image File", command=self.select_file)
-        self.select_file_btn.pack(pady=40)
-        
-        self.file_label = ctk.CTkLabel(tab, text="No file selected")
-        self.file_label.pack(pady=10)
+        try:
+            self.tab_view.set("File")
+            
+            tab = self.tab_view.tab("File")
+            tab.grid_columnconfigure(0, weight=1)
+            
+            self.select_file_btn = ctk.CTkButton(tab, text="Select SVG/Image File", command=self.select_file)
+            self.select_file_btn.grid(row=0, column=0, pady=40, padx=20)
+            
+            self.file_label = ctk.CTkLabel(tab, text="No file selected")
+            self.file_label.grid(row=1, column=0, pady=10)
+            
+        except Exception as e:
+            print(f"Error in setup_file_tab: {e}")
 
     def setup_draw_tab(self):
         tab = self.tab_view.tab("Draw")
@@ -491,7 +508,7 @@ class CookieCutterApp(ctk.CTk):
                 if self.input_file_path.lower().endswith('.svg'):
                     polygons = gen.load_svg(self.input_file_path)
                 else:
-                    polygons = gen.load_image(self.input_file_path)
+                    polygons = gen.load_image(self.input_file_path, invert=self.invert_var.get())
             elif mode == "Draw":
                 # Build Polygon from segments
                 poly_points = []
@@ -520,8 +537,22 @@ class CookieCutterApp(ctk.CTk):
                 if not poly.is_valid:
                     poly = poly.buffer(0)
                 
-                # Calculate Scaling to fit Target Size exactly
-                minx, miny, maxx, maxy = poly.bounds
+                polygons = [poly]
+
+            # --- UNIVERSAL SCALING LOGIC ---
+            # Scale ALL loaded polygons to fit the target size
+            if len(polygons) > 0:
+                import shapely.affinity
+                
+                # Calculate combined bounds
+                minx, miny, maxx, maxy = float('inf'), float('inf'), float('-inf'), float('-inf')
+                for p in polygons:
+                    b = p.bounds
+                    minx = min(minx, b[0])
+                    miny = min(miny, b[1])
+                    maxx = max(maxx, b[2])
+                    maxy = max(maxy, b[3])
+                
                 width = maxx - minx
                 height = maxy - miny
                 max_dim = max(width, height)
@@ -530,24 +561,34 @@ class CookieCutterApp(ctk.CTk):
                 
                 if max_dim > 0:
                     scale_factor = target_mm / max_dim
-                    # Scale polygon
-                    poly = shapely.affinity.scale(poly, xfact=scale_factor, yfact=scale_factor, origin='center')
-                
-                polygons = [poly]
+                    print(f"DEBUG: Scaling by {scale_factor} (Max Dim: {max_dim} -> {target_mm})")
+                    
+                    # Scale all polygons relative to the center of the bounding box
+                    center_x, center_y = (minx + maxx) / 2, (miny + maxy) / 2
+                    polygons = [shapely.affinity.scale(p, xfact=scale_factor, yfact=scale_factor, origin=(center_x, center_y)) for p in polygons]
 
             meshes = []
             import trimesh
-            for poly in polygons:
-                mesh = gen.generate_mesh(poly, 
-                                         cutter_height=self.height_slider.get(), 
-                                         cutter_thickness=self.thick_slider.get(),
-                                         base_width=self.base_slider.get())
-                meshes.append(mesh)
             
-            if len(meshes) > 1:
-                self.generated_mesh = trimesh.util.concatenate(meshes)
+            # Use stamp mode only if file mode and variable is checked and we have multiple shapes
+            if self.stamp_mode_var.get() and len(polygons) > 1:
+                mesh = gen.generate_stamp_mesh(polygons, 
+                                          cutter_height=self.height_slider.get(), 
+                                          cutter_thickness=self.thick_slider.get(),
+                                          base_width=self.base_slider.get())
+                self.generated_mesh = mesh
             else:
-                self.generated_mesh = meshes[0]
+                for poly in polygons:
+                    mesh = gen.generate_mesh(poly, 
+                                             cutter_height=self.height_slider.get(), 
+                                             cutter_thickness=self.thick_slider.get(),
+                                             base_width=self.base_slider.get())
+                    meshes.append(mesh)
+                
+                if len(meshes) > 1:
+                    self.generated_mesh = trimesh.util.concatenate(meshes)
+                else:
+                    self.generated_mesh = meshes[0]
             
             # Enable save button
             self.save_btn.configure(state="normal")

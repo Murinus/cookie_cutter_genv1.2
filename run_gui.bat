@@ -1,2 +1,3 @@
 @echo off
-start "" pythonw.exe gui.py
+python.exe -u gui.py
+pause
